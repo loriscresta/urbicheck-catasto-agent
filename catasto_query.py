@@ -1,12 +1,13 @@
 """
-catasto_query.py — Interroga il WFS INSPIRE dell'Agenzia delle Entrate
-Endpoint pubblico, nessuna autenticazione richiesta.
-Funziona per tutta Italia.
+catasto_query.py — Interroga il WFS INSPIRE AdE via SOAP POST
+Il WFS dell'Agenzia delle Entrate accetta solo richieste SOAP POST (non HTTP GET).
+Risponde con GML che viene convertito in GeoJSON.
 """
 
 import requests
 import logging
 import math
+import xml.etree.ElementTree as ET
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -14,182 +15,173 @@ logger = logging.getLogger(__name__)
 
 class CatastoQuery:
     """
-    Client per il WFS INSPIRE AdE — CadastralParcel layer.
-
-    Documentazione WFS AdE:
-    https://wms.cartografia.agenziaentrate.gov.it/inspire/wfs/ows?
-      SERVICE=WFS&REQUEST=GetCapabilities
+    Client SOAP per il WFS INSPIRE AdE — CadastralParcel layer.
+    Usa POST con envelope SOAP + body WFS GetFeature.
     """
 
     WFS_URL = "https://wms.cartografia.agenziaentrate.gov.it/inspire/wfs/ows"
-    LAYER = "CP:CadastralParcel"
-    TIMEOUT = 20
+    TIMEOUT = 30
 
-    def query_by_coords(
-        self,
-        lat: float,
-        lon: float,
-        buffer_deg: float = 0.0002
-    ) -> dict:
+    def query_by_coords(self, lat: float, lon: float, buffer_deg: float = 0.001) -> dict:
         """
         Trova la particella catastale che contiene il punto (lat, lon).
-        Usa una BBOX con buffer per la query WFS, poi seleziona la particella
-        più vicina/contenente il punto.
+        Tenta prima con buffer standard, poi più grande.
         """
-        minx = lon - buffer_deg
-        miny = lat - buffer_deg
-        maxx = lon + buffer_deg
-        maxy = lat + buffer_deg
-        bbox = f"{miny},{minx},{maxy},{maxx},urn:ogc:def:crs:EPSG::4326"
+        result = self._soap_bbox_query(lat, lon, buffer_deg)
+        if result.get("found"):
+            return result
 
-        params = {
-            "SERVICE": "WFS",
-            "VERSION": "2.0.0",
-            "REQUEST": "GetFeature",
-            "TYPENAMES": self.LAYER,
-            "SRSNAME": "EPSG:4326",
-            "BBOX": bbox,
-            "OUTPUTFORMAT": "application/json",
-            "COUNT": "10"
+        if buffer_deg < 0.005:
+            logger.info(f"Nessun risultato con buffer {buffer_deg}, riprovo con buffer maggiore")
+            return self.query_by_coords(lat, lon, buffer_deg * 4)
+
+        return {"found": False, "note": "Nessuna particella trovata alle coordinate fornite"}
+
+    def debug_raw(self, lat: float, lon: float, buffer_deg: float = 0.001) -> dict:
+        """Restituisce la risposta grezza SOAP AdE per debug."""
+        soap = self._build_soap(lat, lon, buffer_deg)
+        headers = {
+            "Content-Type": "text/xml; charset=utf-8",
+            "SOAPAction": '""',
+        }
+        try:
+            resp = requests.post(
+                self.WFS_URL,
+                data=soap.encode("utf-8"),
+                headers=headers,
+                timeout=self.TIMEOUT
+            )
+            return {
+                "http_status": resp.status_code,
+                "content_type": resp.headers.get("Content-Type", ""),
+                "response_preview": resp.text[:2000],
+                "soap_request_preview": soap[:600],
+            }
+        except Exception as e:
+            return {"error": str(e)}
+
+    # -------------------------------------------------------------------------
+    # SOAP internals
+    # -------------------------------------------------------------------------
+
+    def _build_soap(self, lat: float, lon: float, buffer_deg: float) -> str:
+        """Costruisce l'envelope SOAP per una query BBOX."""
+        minlat = lat - buffer_deg
+        maxlat = lat + buffer_deg
+        minlon = lon - buffer_deg
+        maxlon = lon + buffer_deg
+
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<env:Envelope xmlns:env="http://schemas.xmlsoap.org/soap/envelope/"
+              xmlns:wfs="http://www.opengis.net/wfs/2.0"
+              xmlns:fes="http://www.opengis.net/fes/2.0"
+              xmlns:gml="http://www.opengis.net/gml/3.2">
+  <env:Body>
+    <wfs:GetFeature service="WFS" version="2.0.0" count="10">
+      <wfs:Query typeNames="CP:CadastralParcel">
+        <fes:Filter>
+          <fes:BBOX>
+            <fes:ValueReference>CP:geometry</fes:ValueReference>
+            <gml:Envelope srsName="urn:ogc:def:crs:EPSG::4326">
+              <gml:lowerCorner>{minlat} {minlon}</gml:lowerCorner>
+              <gml:upperCorner>{maxlat} {maxlon}</gml:upperCorner>
+            </gml:Envelope>
+          </fes:BBOX>
+        </fes:Filter>
+      </wfs:Query>
+    </wfs:GetFeature>
+  </env:Body>
+</env:Envelope>"""
+
+    def _soap_bbox_query(self, lat: float, lon: float, buffer_deg: float) -> dict:
+        """Esegue la richiesta SOAP e processa la risposta."""
+        soap = self._build_soap(lat, lon, buffer_deg)
+        headers = {
+            "Content-Type": "text/xml; charset=utf-8",
+            "SOAPAction": '""',
         }
 
         try:
-            logger.info(f"WFS query BBOX: {minx},{miny},{maxx},{maxy}")
-            resp = requests.get(self.WFS_URL, params=params, timeout=self.TIMEOUT)
-            resp.raise_for_status()
-            data = resp.json()
+            logger.info(f"SOAP POST AdE — bbox lat={lat}±{buffer_deg} lon={lon}±{buffer_deg}")
+            resp = requests.post(
+                self.WFS_URL,
+                data=soap.encode("utf-8"),
+                headers=headers,
+                timeout=self.TIMEOUT
+            )
+            logger.info(f"SOAP response: HTTP {resp.status_code} | CT: {resp.headers.get('Content-Type','?')}")
+
+            if resp.status_code != 200:
+                return {"found": False, "note": f"HTTP {resp.status_code}"}
+
+            if "<env:Fault>" in resp.text or "<Fault>" in resp.text:
+                logger.error(f"SOAP Fault: {resp.text[:400]}")
+                return {"found": False, "note": f"SOAP Fault ricevuto"}
+
+            return self._parse_gml(resp.text)
+
         except requests.exceptions.Timeout:
-            logger.error("WFS AdE timeout")
-            return {"found": False, "note": "Timeout WFS AdE (>20s)"}
+            return {"found": False, "note": "Timeout WFS AdE (>30s)"}
         except Exception as e:
-            logger.error(f"Errore WFS AdE: {e}")
-            return {"found": False, "note": f"Errore WFS: {e}"}
+            logger.error(f"SOAP error: {e}")
+            return {"found": False, "note": str(e)}
 
-        features = data.get("features", [])
-        if not features:
-            # Prova con buffer più grande
-            if buffer_deg < 0.001:
-                logger.info("Nessun risultato, riprovo con buffer maggiore")
-                return self.query_by_coords(lat, lon, buffer_deg * 3)
-            return {"found": False, "note": "Nessuna particella trovata alle coordinate fornite"}
+    # -------------------------------------------------------------------------
+    # GML → GeoJSON parser
+    # -------------------------------------------------------------------------
 
-        # Seleziona la feature più vicina al punto (centroide più vicino)
-        best = self._select_best_feature(features, lat, lon)
-        return self._parse_feature(best)
-
-    def query_by_reference(
-        self,
-        codice_comune: str,
-        foglio: str,
-        particella: str,
-        subalterno: Optional[str] = None
-    ) -> dict:
-        """
-        Trova la particella tramite riferimento catastale.
-        Il formato nationalCadastralReference INSPIRE è tipo:
-        IT.AGS.DBT:codice_comune_foglio_particella
-        """
-        # Normalizza
-        foglio_norm = foglio.zfill(4)
-        particella_norm = particella.zfill(5)
-        comune_up = codice_comune.upper()
-
-        # Pattern di ricerca flessibile (il formato esatto varia per comune)
-        filter_cql = (
-            f"nationalCadastralReference LIKE '%{comune_up}%' "
-            f"AND nationalCadastralReference LIKE '%{foglio_norm}%' "
-            f"AND nationalCadastralReference LIKE '%{particella_norm}%'"
-        )
-
-        params = {
-            "SERVICE": "WFS",
-            "VERSION": "2.0.0",
-            "REQUEST": "GetFeature",
-            "TYPENAMES": self.LAYER,
-            "SRSNAME": "EPSG:4326",
-            "CQL_FILTER": filter_cql,
-            "OUTPUTFORMAT": "application/json",
-            "COUNT": "5"
-        }
-
+    def _parse_gml(self, xml_text: str) -> dict:
+        """Converte la risposta GML in un dict GeoJSON-friendly."""
         try:
-            logger.info(f"WFS query by reference: {codice_comune} F{foglio} P{particella}")
-            resp = requests.get(self.WFS_URL, params=params, timeout=self.TIMEOUT)
-            resp.raise_for_status()
-            data = resp.json()
-        except Exception as e:
-            logger.error(f"Errore WFS query by reference: {e}")
-            return {"found": False, "note": f"Errore WFS: {e}"}
+            root = ET.fromstring(xml_text)
+        except ET.ParseError as e:
+            logger.error(f"XML parse error: {e} — preview: {xml_text[:300]}")
+            return {"found": False, "note": "XML parse error"}
 
-        features = data.get("features", [])
-        if not features:
-            return {"found": False, "note": f"Particella F{foglio}/P{particella} non trovata per {codice_comune}"}
+        # Cerca membri WFS
+        members = []
+        for ns_uri in [
+            "http://www.opengis.net/wfs/2.0",
+            "http://www.opengis.net/wfs",
+            "",
+        ]:
+            tag = f"{{{ns_uri}}}member" if ns_uri else "member"
+            found = root.findall(f".//{tag}")
+            if found:
+                members = found
+                break
 
-        return self._parse_feature(features[0])
+        logger.info(f"GML members trovati: {len(members)}")
 
-    def _select_best_feature(self, features: list, lat: float, lon: float) -> dict:
-        """Seleziona la feature con centroide più vicino al punto."""
-        best_feat = features[0]
-        best_dist = float("inf")
+        if not members:
+            logger.warning(f"Nessun member nel GML. Preview: {xml_text[:400]}")
+            return {"found": False, "note": "Nessun feature nel GML"}
 
-        for feat in features:
-            geom = feat.get("geometry", {})
-            if not geom:
-                continue
-            cx, cy = self._centroid(geom)
-            dist = math.sqrt((cx - lon) ** 2 + (cy - lat) ** 2)
-            if dist < best_dist:
-                best_dist = dist
-                best_feat = feat
+        return self._parse_member(members[0])
 
-        return best_feat
+    def _parse_member(self, member: ET.Element) -> dict:
+        """Estrae dati e geometria da un GML member."""
+        ncr = None
+        area_mq = None
 
-    def _centroid(self, geom: dict) -> tuple:
-        """Calcola centroide approssimato della geometria."""
-        gtype = geom.get("type", "")
-        coords = geom.get("coordinates", [])
+        # Scorri tutti gli elementi in cerca di campi noti
+        for elem in member.iter():
+            local = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+            if local in ("nationalCadastralReference", "label") and elem.text:
+                ncr = elem.text.strip()
+            elif local == "areaValue" and elem.text:
+                try:
+                    area_mq = round(float(elem.text) * 10000, 1)
+                except ValueError:
+                    pass
 
-        all_points = []
-        if gtype == "Polygon":
-            all_points = coords[0] if coords else []
-        elif gtype == "MultiPolygon":
-            for poly in coords:
-                all_points.extend(poly[0] if poly else [])
-        elif gtype == "Point":
-            return coords[0], coords[1]
+        # Estrai geometria
+        geom = self._extract_geometry(member)
+        if not geom:
+            return {"found": False, "note": "Geometria non estratta dal GML"}
 
-        if not all_points:
-            return 0.0, 0.0
-
-        xs = [p[0] for p in all_points]
-        ys = [p[1] for p in all_points]
-        return sum(xs) / len(xs), sum(ys) / len(ys)
-
-    def _parse_feature(self, feat: dict) -> dict:
-        """Estrae i campi rilevanti da una feature WFS."""
-        props = feat.get("properties", {})
-        geom = feat.get("geometry")
-
-        ncr = props.get("nationalCadastralReference", "")
-        area_ha = props.get("areaValue")
-        area_mq = round(float(area_ha) * 10000, 1) if area_ha else None
-
-        # Estrai foglio e particella dalla reference
-        foglio, particella = self._parse_ncr(ncr)
-
-        cx, cy = self._centroid(geom) if geom else (None, None)
-
-        # Costruisci GeoJSON Feature
-        geojson_feature = {
-            "type": "Feature",
-            "properties": {
-                "nationalCadastralReference": ncr,
-                "foglio": foglio,
-                "particella": particella,
-                "area_mq": area_mq
-            },
-            "geometry": geom
-        }
+        foglio, particella = self._parse_ncr(ncr or "")
+        cx, cy = self._centroid_geom(geom)
 
         return {
             "found": True,
@@ -197,23 +189,86 @@ class CatastoQuery:
             "foglio": foglio,
             "particella": particella,
             "area_mq": area_mq,
-            "geojson": geojson_feature,
+            "geojson": {
+                "type": "Feature",
+                "properties": {
+                    "nationalCadastralReference": ncr,
+                    "foglio": foglio,
+                    "particella": particella,
+                    "area_mq": area_mq,
+                },
+                "geometry": geom,
+            },
             "centroid": {"lat": cy, "lon": cx} if cx is not None else None,
         }
 
+    def _extract_geometry(self, root: ET.Element) -> Optional[dict]:
+        """Estrae Polygon o MultiPolygon dal GML."""
+        for elem in root.iter():
+            local = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+            if local == "Polygon":
+                coords = self._polygon_coords(elem)
+                if coords:
+                    return {"type": "Polygon", "coordinates": [coords]}
+            elif local == "MultiSurface":
+                return self._multisurface(elem)
+        return None
+
+    def _polygon_coords(self, poly_elem: ET.Element) -> list:
+        """Estrae lista di [lon, lat] da un gml:Polygon."""
+        for elem in poly_elem.iter():
+            local = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+            if local == "posList" and elem.text:
+                raw = elem.text.strip().split()
+                pts = []
+                try:
+                    for i in range(0, len(raw) - 1, 2):
+                        # GML EPSG:4326 URN → lat first, lon second
+                        lat_v = float(raw[i])
+                        lon_v = float(raw[i + 1])
+                        pts.append([lon_v, lat_v])  # GeoJSON: [lon, lat]
+                    return pts
+                except (ValueError, IndexError):
+                    pass
+        return []
+
+    def _multisurface(self, ms_elem: ET.Element) -> Optional[dict]:
+        """Converte gml:MultiSurface in GeoJSON."""
+        polys = []
+        for elem in ms_elem.iter():
+            local = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+            if local == "Polygon":
+                coords = self._polygon_coords(elem)
+                if coords:
+                    polys.append([coords])
+        if len(polys) == 1:
+            return {"type": "Polygon", "coordinates": polys[0]}
+        if len(polys) > 1:
+            return {"type": "MultiPolygon", "coordinates": polys}
+        return None
+
+    def _centroid_geom(self, geom: dict) -> tuple:
+        gtype = geom.get("type", "")
+        coords = geom.get("coordinates", [])
+        pts = []
+        if gtype == "Polygon":
+            pts = coords[0] if coords else []
+        elif gtype == "MultiPolygon":
+            for poly in coords:
+                pts.extend(poly[0] if poly else [])
+        if not pts:
+            return None, None
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return sum(xs) / len(xs), sum(ys) / len(ys)
+
     def _parse_ncr(self, ncr: str) -> tuple:
-        """
-        Estrae foglio e particella dal nationalCadastralReference INSPIRE.
-        Formato tipico: IT.AGS.DBT:CODCOM_FOG_PART o varianti regionali.
-        """
         if not ncr:
             return None, None
-
-        # Prova split per separatori comuni
-        parts = ncr.replace("IT.AGS.DBT:", "").replace("IT:", "").split("_")
+        clean = ncr.replace("IT.AGS.DBT:", "").replace("IT:", "")
+        parts = clean.split("_")
         if len(parts) >= 3:
             return parts[-2], parts[-1]
-        elif len(parts) == 2:
+        if len(parts) == 2:
             return parts[0], parts[1]
-
         return None, ncr

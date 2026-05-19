@@ -107,6 +107,12 @@ def get_polygon_by_reference(req: PolygonByRefRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/debug")
+def debug_wfs(lat: float, lon: float, buffer: float = 0.001):
+    """Risposta grezza SOAP AdE — per diagnostica."""
+    return catasto.debug_raw(lat=lat, lon=lon, buffer_deg=buffer)
+
+
 @app.get("/parcel-info")
 def get_parcel_info(lat: float, lon: float):
     """
